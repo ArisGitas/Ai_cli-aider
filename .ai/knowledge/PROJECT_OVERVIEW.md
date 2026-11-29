@@ -14,6 +14,9 @@ verified_against: app.py, catalog.py, run.sh, run.bat
 - **Hands** = **Aider**, run by the brain as `aider --message "<task>" <files>`. Aider writes the code with
   any model (Gemini, OpenAI, Anthropic, DeepSeek, OpenRouter, Groq, Mistral, xAI, OpenAI-compatible, Ollama)
   and commits every change.
+- **Subscription-only mode (default, coder = "self")**: no Aider, no API key. The CLI edits files itself with the
+  user's subscription (\`SELF_PROMPT\`, edit tools allowed in \`brain_args(self_edit=True)\`), and the app commits
+  after every answer (\`commit_changes()\`).
 No local GPU is needed. Public project; UI is Greek only, prompts to the AIs are English.
 
 ## Who uses it / how

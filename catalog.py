@@ -49,6 +49,9 @@ BRAINS = {
 #   models:  προτάσεις (μπορείς να γράψεις όποιο θέλεις)
 # ---------------------------------------------------------------------------------------------------------
 CODERS = {
+    "self": {"label": "Ο ίδιος ο εγκέφαλος (μόνο συνδρομή)", "prefix": "", "key": "", "models": [],
+             "note": "Χωρίς κλειδί και χωρίς Aider: το CLI γράφει μόνο του τον κώδικα με τη συνδρομή σου "
+                     "(Google / Claude Pro / ChatGPT Plus). Η εφαρμογή κάνει commit μετά από κάθε απάντηση."},
     "gemini": {"label": "Google Gemini API", "prefix": "gemini/", "key": "GEMINI_API_KEY",
                "models": ["gemini-2.5-flash", "gemini-2.5-pro"],
                "note": "Δωρεάν κλειδί από aistudio.google.com"},
