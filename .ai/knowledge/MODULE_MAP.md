@@ -16,4 +16,4 @@ verified_against: repo tree
 | `catalog.py` | Data only: `BRAINS` (CLIs: npm package, exe, output format, login args) |
 | `run.sh` / `run.bat` | First run: create `.venv` with PySide6; then start the app |
 | `requirements.txt` | PySide6 |
-| `app.py: ensure_git() / commit_changes()` | Makes the project a git repo if needed; commits after each answer |
+| `app.py: ensure_git() / commit_changes()` | Makes the project a git repo if needed (baseline commit + .gitignore), commits the user's own uncommitted changes separately, commits after each answer; `undo()` resets only CodeDeck commits |
