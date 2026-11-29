@@ -2,7 +2,7 @@
 type: core
 always_read: true
 initialized: true
-project_name: Tandem
+project_name: CodeDeck
 last_full_review: 2026-11-29
 ---
 
@@ -17,7 +17,7 @@ last_full_review: 2026-11-29
 
 ## Is this project initialized?
 
-**Yes** (2026-11-29). Tandem: brain CLI + Aider. Start with `knowledge/PROJECT_OVERVIEW.md`.
+**Yes** (2026-11-29). CodeDeck: drives any AI coding CLI with the user's subscription. Roadmap: `../PLAN.md`. Start with `knowledge/PROJECT_OVERVIEW.md`.
 
 ## Knowledge coverage
 

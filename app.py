@@ -1,8 +1,6 @@
-"""Tandem: ένα AI «εγκέφαλος» (CLI) σχεδιάζει και ελέγχει, και το Aider γράφει τον κώδικα με όποιο μοντέλο θέλεις.
-
-Εγκέφαλοι: Gemini CLI, Claude Code, Codex CLI, Qwen Code, OpenCode ή οποιοδήποτε άλλο CLI.
-Χέρια: Aider με Gemini / OpenAI / Anthropic / DeepSeek / OpenRouter / Groq / Mistral / xAI / δικό σου server / Ollama.
-Το run.sh / run.bat εγκαθιστά το Aider στο .venv· τα CLI εγκαθίστανται από την εφαρμογή στο node_modules.
+"""CodeDeck: δουλεύεις στο project σου με όποιο AI CLI έχεις συνδρομή (Gemini CLI, Claude Code, Codex,
+Qwen Code, OpenCode ή δικό σου), από ένα απλό ελληνικό παράθυρο. Το CLI αλλάζει τα αρχεία και η εφαρμογή
+κάνει commit μετά από κάθε απάντηση, ώστε όλα να αναιρούνται εύκολα. Χωρίς κλειδιά API.
 """
 import html
 import json
@@ -19,41 +17,18 @@ from PySide6.QtWidgets import (QApplication, QComboBox, QDialog, QDialogButtonBo
                                QGroupBox, QHBoxLayout, QLabel, QLineEdit, QMainWindow, QPlainTextEdit, QPushButton,
                                QSplitter, QTextBrowser, QVBoxLayout, QWidget)
 
-from catalog import BRAINS, CODERS
+from catalog import BRAINS
 
 APP_DIR = Path(__file__).resolve().parent
 WIN = os.name == "nt"
-CONFIG = Path.home() / ".tandem.json"
-DEFAULTS = {"project": "", "brain": "gemini", "brain_model": "", "custom_cmd": "", "coder": "self",
-            "coder_model": "", "keys": {}, "bases": {}}
+CONFIG = Path.home() / ".codedeck.json"
+DEFAULTS = {"project": "", "brain": "gemini", "brain_model": "", "custom_cmd": ""}
 ANSI = re.compile(r"\x1b\[[0-9;?]*[A-Za-z]")
 AUTH_WORDS = ("auth", "login", "log in", "api key", "credential", "unauthorized", "401", "token")
-# Εργαλεία που έρχονται με την εφαρμογή: το Aider στο .venv, τα CLI στο node_modules.
+# Τα CLI που εγκαθιστά η εφαρμογή μπαίνουν στο node_modules του φακέλου της.
 BUNDLED = [Path(sys.executable).parent, APP_DIR / "node_modules" / ".bin"]
 
-PROMPT = """You are the ARCHITECT for this project. You plan, review and test, but you do NOT edit code files
-yourself. Every code change goes through Aider, a coding tool you run in the shell:
-
-  aider --message "<task>" <file1> <file2> ...
-
-(Aider is already configured with its model and flags; just pass the task and the files.)
-How to write an Aider task:
-- One small change with one result. Pass the exact files on the command line and name the functions.
-- Say exactly what to change and what NOT to change. Include error messages verbatim when fixing.
-- Aider commits each change by itself. For a new file, pass the new path too: Aider creates it.
-After each Aider run:
-1. Check the result with `git show --stat HEAD` and `git diff HEAD~1`, and read the changed code.
-2. Run the project's tests / build if it has them.
-3. If it is wrong, send Aider a fix task (max 3 tries per step). Undo with `git reset --hard HEAD~1` only for a
-   commit Aider just made in this conversation.
-Never push, never force, never touch secrets; ask the user before deleting data or deploying.
-Reply to the user briefly, in Greek: what you asked Aider, what came out, what was checked.
-
-User message:
-"""
-
-
-SELF_PROMPT = """You are the coding agent for this project. Make the changes yourself with your file tools.
+PROMPT = """You are the coding agent for this project. Make the changes yourself with your file tools.
 Work in small steps: read the relevant code first, change only what the task needs, keep the project's style.
 After changing code, run the project's tests / build if it has them and fix what breaks.
 Do not commit: the app commits your changes after each answer. Never push, never touch secrets; ask the user
@@ -100,33 +75,26 @@ def find(name):
 TEST_CMDS = ["git", "npm", "npx", "pnpm", "yarn", "node", "python", "python3", "pytest", "dotnet", "cargo", "go"]
 
 
-def brain_args(brain: str, prompt: str, model: str, resume: bool, self_edit: bool = False) -> list:
-    """Οι παράμετροι για να τρέξει ο εγκέφαλος χωρίς διάλογο.
-    self_edit=False: άδεια μόνο για aider/git/ανάγνωση. self_edit=True: γράφει ο ίδιος τα αρχεία."""
+def brain_args(brain: str, prompt: str, model: str, resume: bool) -> list:
+    """Οι παράμετροι για να τρέξει το CLI χωρίς διάλογο: αλλάζει αρχεία, τρέχει μόνο git και tests/build."""
     if brain in ("gemini", "qwen"):
-        shell = ["aider", "git"] if not self_edit else TEST_CMDS
-        tools = [f"run_shell_command({c})" for c in shell] + [
-            "read_file", "read_many_files", "list_directory", "glob", "search_file_content"]
-        if self_edit:
-            tools += ["write_file", "replace", "edit"]
+        tools = [f"run_shell_command({c})" for c in TEST_CMDS] + [
+            "read_file", "read_many_files", "list_directory", "glob", "search_file_content",
+            "write_file", "replace", "edit"]
         args = ["-p", prompt, "--output-format", "stream-json",
-                "--approval-mode", ("auto_edit" if brain == "gemini" else "auto-edit") if self_edit else "default",
+                "--approval-mode", "auto_edit" if brain == "gemini" else "auto-edit",  # το Qwen θέλει παύλα
                 "--allowed-tools", ",".join(tools)]  # ένα όρισμα, χωρισμένα με κόμμα
         if resume:  # Gemini: --resume latest · Qwen: --continue (το --resume του θέλει ID)
             args += ["--resume", "latest"] if brain == "gemini" else ["--continue"]
     elif brain == "claude":
-        allowed = ["Read", "Grep", "Glob", "LS"] + (
-            ["Edit", "MultiEdit", "Write", "TodoWrite"] + [f"Bash({c}:*)" for c in TEST_CMDS] if self_edit
-            else ["Bash(aider:*)", "Bash(git:*)"])
+        allowed = ["Read", "Grep", "Glob", "LS", "Edit", "MultiEdit", "Write", "TodoWrite"] + [
+            f"Bash({c}:*)" for c in TEST_CMDS]
         args = ["-p", prompt, "--output-format", "stream-json", "--verbose",
-                "--permission-mode", "acceptEdits" if self_edit else "default", "--allowedTools", *allowed]
+                "--permission-mode", "acceptEdits", "--allowedTools", *allowed]
         if resume:
             args += ["--continue"]
     elif brain == "codex":
-        # workspace-write: γράφει μόνο μέσα στο project· το Aider όμως θέλει δίκτυο για το API του μοντέλου
-        args = ["exec", "--json", "--skip-git-repo-check", "--sandbox", "workspace-write"]
-        if not self_edit:
-            args += ["-c", "sandbox_workspace_write.network_access=true"]
+        args = ["exec", "--json", "--skip-git-repo-check", "--sandbox", "workspace-write"]  # γράφει μόνο στο project
         if resume:
             args += ["resume", "--last"]
         args += [prompt]
@@ -142,7 +110,7 @@ def brain_args(brain: str, prompt: str, model: str, resume: bool, self_edit: boo
 class Window(QMainWindow):
     def __init__(self):
         super().__init__()
-        self.setWindowTitle("Tandem")
+        self.setWindowTitle("CodeDeck")
         self.resize(1000, 800)
         self.cfg = load()
         self.proc = None
@@ -183,34 +151,12 @@ class Window(QMainWindow):
         bform.addRow("Μοντέλο:", self.brain_model)
         bform.addRow("Εντολή:", self.custom_cmd)
         bform.addRow(self.brain_note)
-        bbox = QGroupBox("🧠  Εγκέφαλος: σχεδιάζει και ελέγχει")
+        bbox = QGroupBox("🤖  AI CLI")
         bbox.setLayout(bform)
-
-        # ---- coder ----
-        self.coder = QComboBox()
-        for k, c in CODERS.items():
-            self.coder.addItem(c["label"], k)
-        self.coder.setCurrentIndex(max(0, self.coder.findData(self.cfg["coder"])))
-        self.coder_model = QComboBox()
-        self.coder_model.setEditable(True)
-        self.key = QLineEdit()
-        self.key.setEchoMode(QLineEdit.Password)
-        self.base = QLineEdit()
-        self.coder_note = QLabel()
-        self.coder_note.setWordWrap(True)
-        self.coder_note.setStyleSheet("color: gray;")
-        cform = QFormLayout()
-        cform.addRow("Γράφει:", self.coder)
-        cform.addRow("Μοντέλο:", self.coder_model)
-        cform.addRow("Κλειδί API:", self.key)
-        cform.addRow("Διεύθυνση:", self.base)
-        cform.addRow(self.coder_note)
-        cbox = QGroupBox("✋  Κώδικας: ποιος γράφει τις αλλαγές")
-        cbox.setLayout(cform)
 
         # ---- ρυθμίσεις σε ξεχωριστό παράθυρο (⚙) ----
         self.settings = QDialog(self)
-        self.settings.setWindowTitle("Ρυθμίσεις Tandem")
+        self.settings.setWindowTitle("Ρυθμίσεις CodeDeck")
         self.settings.resize(560, 0)
         done = QDialogButtonBox()
         done.addButton("Κλείσιμο", QDialogButtonBox.RejectRole)
@@ -218,26 +164,22 @@ class Window(QMainWindow):
         self.settings.finished.connect(lambda _: (self.store(), self.refresh_bar()))
         sl = QVBoxLayout(self.settings)
         sl.addWidget(bbox)
-        sl.addWidget(cbox)
         sl.addWidget(done)
 
-        # ---- πάνω μπάρα: project / εγκέφαλος / κώδικας / ρυθμίσεις ----
+        # ---- πάνω μπάρα: project / AI / ρυθμίσεις ----
         self.project_btn = QPushButton()
         self.project_btn.clicked.connect(self.pick_project)
         self.brain_btn = QPushButton()
         self.brain_btn.clicked.connect(self.open_settings)
-        self.coder_btn = QPushButton()
-        self.coder_btn.clicked.connect(self.open_settings)
         gear = QPushButton("⚙")
         gear.setToolTip("Ρυθμίσεις")
         gear.clicked.connect(self.open_settings)
-        for btn in (self.project_btn, self.brain_btn, self.coder_btn, gear):
+        for btn in (self.project_btn, self.brain_btn, gear):
             btn.setCursor(Qt.PointingHandCursor)
             btn.setMinimumHeight(34)
         bar = QHBoxLayout()
         bar.addWidget(self.project_btn, 2)
         bar.addWidget(self.brain_btn, 2)
-        bar.addWidget(self.coder_btn, 2)
         bar.addWidget(gear)
 
         # ---- chat ----
@@ -282,15 +224,12 @@ class Window(QMainWindow):
         self.setCentralWidget(central)
 
         self.brain.currentIndexChanged.connect(self.brain_changed)
-        self.coder.currentIndexChanged.connect(self.coder_changed)
-        for w in (self.project, self.brain_model, self.custom_cmd, self.key, self.base):
+        for w in (self.project, self.brain_model, self.custom_cmd):
             w.editingFinished.connect(self.store)
-        self.coder_model.currentTextChanged.connect(lambda _: self.store())
         self.brain_changed(store=False)
-        self.coder_changed(store=False, first=True)
         self.refresh_bar()
         self.welcome()
-        if any(area in ("brain", "coder") for area, _ in self.problems()):
+        if any(area == "brain" for area, _ in self.problems()):
             QTimer.singleShot(300, self.open_settings)  # πρώτη φορά: άνοιξε κατευθείαν τις ρυθμίσεις
 
     # ---------- πάνω μπάρα ----------
@@ -305,30 +244,14 @@ class Window(QMainWindow):
             out.append(("brain", "Γράψε την εντολή του CLI σου με {prompt} (⚙ Ρυθμίσεις)."))
         elif key != "custom" and not find(self.b()["exe"]):
             out.append(("brain", f"Εγκατάστησε το {self.b()['label']}: ⚙ Ρυθμίσεις → «Εγκατάσταση», μετά «Σύνδεση»."))
-        c = self.c()
-        if self.coder.currentData() == "self":
-            if self.brain.currentData() == "custom":
-                out.append(("coder", "Το δικό σου CLI δεν ξέρουμε αν γράφει αρχεία· διάλεξε άλλο «Κώδικας»."))
-            return out
-        if c["key"] and not self.key.text().strip() and not os.environ.get(c["key"]):
-            out.append(("coder", f"Βάλε κλειδί API για {c['label']} (⚙ Ρυθμίσεις). {c['note']}"))
-        if c.get("base") and not self.base.text().strip():
-            out.append(("coder", "Βάλε τη διεύθυνση του server (⚙ Ρυθμίσεις)."))
-        if not find("aider"):
-            out.append(("aider", "Λείπει το Aider: άνοιξε την εφαρμογή από το run.sh / run.bat (το εγκαθιστά μόνο του)."))
         return out
 
     def refresh_bar(self):
         probs = {area for area, _ in self.problems()}
         root = self.project.text().strip()
         self.project_btn.setText(f"📁  {Path(root).name}" if root and "project" not in probs else "📁  Διάλεξε project")
-        self.brain_btn.setText(f"🧠  {self.b()['label'].split(' (')[0]}  {'⚠' if 'brain' in probs else '✅'}")
-        self.brain_btn.setToolTip("Εγκέφαλος: σχεδιάζει και ελέγχει. Κλικ για ρυθμίσεις.")
-        model = self.coder_model.currentText().strip()
-        if self.coder.currentData() == "self":
-            model = "ο ίδιος (συνδρομή)"
-        self.coder_btn.setText(f"✋  {model or self.c()['label']}  {'⚠' if probs & {'coder', 'aider'} else '✅'}")
-        self.coder_btn.setToolTip(f"Κώδικας: το Aider με {self.c()['label']}. Κλικ για ρυθμίσεις.")
+        self.brain_btn.setText(f"🤖  {self.b()['label'].split(' (')[0]}  {'⚠' if 'brain' in probs else '✅'}")
+        self.brain_btn.setToolTip("Το AI που δουλεύει στο project. Κλικ για ρυθμίσεις.")
         self.project_btn.setToolTip(root or "Ο φάκελος όπου θα γίνουν οι αλλαγές")
 
     def open_settings(self):
@@ -346,18 +269,13 @@ class Window(QMainWindow):
         if not probs:
             self.add("info", "Έτοιμο. Γράψε τι θέλεις να γίνει στο project και πάτα Αποστολή (Ctrl+Enter).")
             return
-        how = ("Το AI που διάλεξες γράφει τον κώδικα με τη συνδρομή σου και η εφαρμογή κάνει commit κάθε αλλαγή."
-               if self.coder.currentData() == "self" else
-               "Ο 🧠 εγκέφαλος σχεδιάζει και ελέγχει, το ✋ Aider γράφει τον κώδικα και κάνει commit κάθε αλλαγή.")
-        self.add("info", f"Καλώς ήρθες στο Tandem! {how} Για να ξεκινήσεις:\n"
+        self.add("info", "Καλώς ήρθες στο CodeDeck! Το AI που διάλεξες δουλεύει στο project σου με τη συνδρομή σου "
+                         "και η εφαρμογή κάνει commit κάθε αλλαγή. Για να ξεκινήσεις:\n"
                  + "\n".join(f"{i}. {text}" for i, (_, text) in enumerate(probs, 1)))
 
     # ---------- settings ----------
     def b(self):
         return BRAINS[self.brain.currentData()]
-
-    def c(self):
-        return CODERS[self.coder.currentData()]
 
     def brain_changed(self, *_, store=True):
         b, key = self.b(), self.brain.currentData()
@@ -387,39 +305,9 @@ class Window(QMainWindow):
             if label:
                 label.setVisible(visible)
 
-    def coder_changed(self, *_, store=True, first=False):
-        c, key = self.c(), self.coder.currentData()
-        self.coder_model.blockSignals(True)
-        self.coder_model.clear()
-        self.coder_model.addItems(c["models"])
-        self.coder_model.setEditText(self.cfg["coder_model"] if first and self.cfg["coder"] == key
-                                     else (c["models"][0] if c["models"] else ""))
-        self.coder_model.blockSignals(False)
-        self.key.setText(self.cfg["keys"].get(key, ""))
-        self.key.setVisible(bool(c["key"]))
-        self.bform_label(self.key, bool(c["key"]))
-        self.key.setPlaceholderText(f"{c['key']} (κενό = από το περιβάλλον)" if c["key"] else "")
-        self.base.setVisible(bool(c.get("base")))
-        self.bform_label(self.base, bool(c.get("base")))
-        self.base.setText(self.cfg["bases"].get(key, "http://localhost:11434" if key == "ollama" else ""))
-        self.base.setPlaceholderText("http://192.168.1.50:11434" if key == "ollama" else "https://.../v1")
-        self.coder_note.setText(c["note"])
-        self.coder_model.setVisible(key != "self")
-        self.bform_label(self.coder_model, key != "self")
-        if store:
-            self.store()
-        if hasattr(self, "project_btn"):
-            self.refresh_bar()
-        self.fit_settings()
-
     def store(self):
-        coder = self.coder.currentData()
         self.cfg.update(project=self.project.text().strip(), brain=self.brain.currentData(),
-                        brain_model=self.brain_model.text().strip(), custom_cmd=self.custom_cmd.text().strip(),
-                        coder=coder, coder_model=self.coder_model.currentText().strip())
-        self.cfg["keys"][coder] = self.key.text().strip()
-        if self.c().get("base"):
-            self.cfg["bases"][coder] = self.base.text().strip()
+                        brain_model=self.brain_model.text().strip(), custom_cmd=self.custom_cmd.text().strip())
         save(self.cfg)
 
     def pick_project(self):
@@ -490,8 +378,7 @@ class Window(QMainWindow):
     # ---------- chat view ----------
     def add(self, kind, text):
         name = self.b()["label"].split(" (")[0] if hasattr(self, "brain") else "AI"
-        styles = {"you": ("#9ecbff", "Εσύ"), "brain": ("#e6e6e6", name), "to": ("#f3a6c0", "→ Aider"),
-                  "from": ("#b7f0b1", "← Aider"), "tool": ("#8a8a8a", "εργαλείο"), "info": ("#8a8a8a", ""),
+        styles = {"you": ("#9ecbff", "Εσύ"), "brain": ("#e6e6e6", name), "tool": ("#8a8a8a", "εργαλείο"), "info": ("#8a8a8a", ""),
                   "error": ("#ff7b72", "Σφάλμα")}
         color, label = styles.get(kind, ("#cccccc", kind))
         body = html.escape(text).replace("\n", "<br>")
@@ -510,20 +397,6 @@ class Window(QMainWindow):
         self.add("error", text)
 
     # ---------- run ----------
-    def aider_env(self, env: QProcessEnvironment):
-        """Ρυθμίσεις του Aider μέσω μεταβλητών περιβάλλοντος: έτσι ο εγκέφαλος γράφει απλά `aider --message ...`."""
-        c, key = self.c(), self.coder.currentData()
-        env.insert("AIDER_MODEL", c["prefix"] + self.cfg["coder_model"])
-        for name, value in (("AIDER_YES_ALWAYS", "true"), ("AIDER_STREAM", "false"), ("AIDER_PRETTY", "false"),
-                            ("AIDER_CHECK_UPDATE", "false"), ("AIDER_SHOW_MODEL_WARNINGS", "false"),
-                            ("AIDER_GITIGNORE", "false"), ("AIDER_ANALYTICS", "false")):
-            env.insert(name, value)
-        if c["key"] and self.cfg["keys"].get(key):
-            env.insert(c["key"], self.cfg["keys"][key])
-        if c.get("base") and self.cfg["bases"].get(key):
-            env.insert(c["base"], self.cfg["bases"][key])
-        env.insert("PATH", os.pathsep.join([str(d) for d in BUNDLED] + [env.value("PATH")]))
-
     def send(self):
         text = self.input.toPlainText().strip()
         root = Path(self.project.text().strip())
@@ -535,8 +408,7 @@ class Window(QMainWindow):
             return
         self.store()
         key = self.brain.currentData()
-        self_edit = self.coder.currentData() == "self"
-        prompt = text if self.resume else (SELF_PROMPT if self_edit else PROMPT) + text
+        prompt = text if self.resume else PROMPT + text
         if key == "custom":
             tmpl = self.cfg["custom_cmd"]
             if "{prompt}" not in tmpl:
@@ -550,15 +422,12 @@ class Window(QMainWindow):
             if not exe:
                 self.add("error", f"Δεν βρέθηκε το {self.b()['label']}. Πάτα «Εγκατάσταση».")
                 return
-            args = brain_args(key, prompt, self.cfg["brain_model"], self.resume, self_edit)
+            args = brain_args(key, prompt, self.cfg["brain_model"], self.resume)
         self.input.clear()
         self.add("you", text)
         env = QProcessEnvironment.systemEnvironment()
-        if self_edit:
-            env.insert("PATH", os.pathsep.join([str(d) for d in BUNDLED] + [env.value("PATH")]))
-            self.ensure_git(root)
-        else:
-            self.aider_env(env)
+        env.insert("PATH", os.pathsep.join([str(d) for d in BUNDLED] + [env.value("PATH")]))
+        self.ensure_git(root)
         env.insert("GEMINI_CLI_TRUST_WORKSPACE", "true")  # ο φάκελος τον διάλεξε ο χρήστης· αλλιώς το Gemini αρνείται headless
         self.proc = QProcess(self)
         self.proc.setProcessEnvironment(env)
@@ -572,7 +441,7 @@ class Window(QMainWindow):
         self.failed = False
         self.send_btn.setEnabled(False)
         self.stop_btn.setEnabled(True)
-        self.status.setText("Ο εγκέφαλος σκέφτεται…")
+        self.status.setText("Το AI σκέφτεται…")
         if WIN and exe.lower().endswith((".cmd", ".bat")):
             self.proc.start("cmd.exe", ["/c", exe, *args])
         else:
@@ -594,13 +463,13 @@ class Window(QMainWindow):
                 self.add("info", "Ο φάκελος έγινε git repo, ώστε κάθε αλλαγή να αναιρείται εύκολα.")
 
     def commit_changes(self):
-        """Commit όσων άλλαξε ο εγκέφαλος σε αυτή την απάντηση."""
+        """Commit όσων άλλαξε το AI σε αυτή την απάντηση."""
         code, status = self.git("status", "--porcelain")
         if code != 0 or not status:
             return
         self.git("add", "-A")
-        msg = "Tandem: " + " ".join(self.task.split())[:70]
-        who = [] if self.git("config", "user.name")[1] else ["-c", "user.name=Tandem", "-c", "user.email=tandem@local"]
+        msg = "CodeDeck: " + " ".join(self.task.split())[:70]
+        who = [] if self.git("config", "user.name")[1] else ["-c", "user.name=CodeDeck", "-c", "user.email=codedeck@local"]
         code, _ = self.git(*who, "commit", "-q", "-m", msg)
         if code == 0:
             files = len(status.splitlines())
@@ -667,9 +536,6 @@ class Window(QMainWindow):
             ev = None
         if not isinstance(ev, dict):  # απλό κείμενο (OpenCode, δικό σου CLI)
             self.text += s + "\n"
-            if "aider" in s and "--message" in s:
-                self.flush()
-                self.add("to", s)
             return
         fmt = self.b()["format"]
         (self.ev_claude if fmt == "claude" else self.ev_codex if fmt == "codex" else self.ev_gemini)(ev)
@@ -681,18 +547,14 @@ class Window(QMainWindow):
 
     def tool_call(self, call_id, name, cmd, detail=""):
         self.flush()
-        if cmd.lstrip().startswith("aider") or " aider " in f" {cmd} ":
-            self.pending.add(call_id)
-            self.add("to", self.short(cmd))
-            self.status.setText("Το Aider γράφει κώδικα…")
-        else:
-            self.add("tool", f"{name} {str(cmd or detail)[:200]}")
+        self.add("tool", f"{name} {str(cmd or detail)[:200]}")
+        self.status.setText(f"Δουλεύει: {name}…")
 
     def tool_done(self, call_id, output):
-        if call_id in self.pending:
-            self.pending.discard(call_id)
-            self.add("from", str(output)[-3000:])
-            self.status.setText("Ο εγκέφαλος ελέγχει…")
+        out = str(output or "").strip()
+        if out and ("error" in out.lower() or "failed" in out.lower()):
+            self.add("tool", out[-600:])  # δείξε μόνο αποτυχίες εντολών, όχι κάθε αρχείο που διαβάστηκε
+        self.status.setText("Το AI δουλεύει…")
 
     def ev_gemini(self, ev):
         """Gemini CLI / Qwen Code: init, message, tool_use, tool_result, result."""
@@ -762,32 +624,9 @@ class Window(QMainWindow):
         elif t == "turn.completed":
             self.status.setText("Έτοιμο")
 
-    @staticmethod
-    def short(cmd: str) -> str:
-        """Μόνο η εργασία και τα αρχεία της εντολής aider."""
-        try:
-            parts = shlex.split(cmd)
-        except ValueError:
-            return cmd[:2000]
-        if "aider" in parts:
-            parts = parts[parts.index("aider"):]
-        task, files, i = "", [], 1
-        while i < len(parts):
-            p = parts[i]
-            if p in ("--message", "-m") and i + 1 < len(parts):
-                task, i = parts[i + 1], i + 2
-            elif p == "--model":
-                i += 2
-            elif p.startswith("-"):
-                i += 1
-            else:
-                files.append(p)
-                i += 1
-        return (task + ("\nΑρχεία: " + " ".join(files) if files else "")) if task else cmd[:2000]
-
     def on_error(self, err):
         if err == QProcess.FailedToStart:
-            self.add("error", "Ο εγκέφαλος δεν ξεκίνησε. Έλεγξε ότι είναι εγκατεστημένος (κουμπί «Εγκατάσταση»).")
+            self.add("error", "Το CLI δεν ξεκίνησε. Έλεγξε ότι είναι εγκατεστημένος (κουμπί «Εγκατάσταση»).")
 
     def on_finished(self, *_):
         if self.buf.strip():
@@ -797,8 +636,7 @@ class Window(QMainWindow):
             self.error(ANSI.sub("", self.err))
         elif self.answered and not self.failed:
             self.resume = True  # το επόμενο μήνυμα συνεχίζει την ίδια συζήτηση
-        if self.coder.currentData() == "self":
-            self.commit_changes()
+        self.commit_changes()
         self.proc = None
         self.send_btn.setEnabled(True)
         self.stop_btn.setEnabled(False)
@@ -827,7 +665,7 @@ QSplitter::handle { background: transparent; height: 6px; }
 
 def main():
     app = QApplication(sys.argv)
-    app.setApplicationName("Tandem")
+    app.setApplicationName("CodeDeck")
     app.setStyleSheet(STYLE)
     w = Window()
     w.show()
