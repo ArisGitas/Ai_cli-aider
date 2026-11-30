@@ -14,7 +14,7 @@ from pathlib import Path
 
 from PySide6.QtCore import QProcess, QProcessEnvironment, Qt, QTimer
 from PySide6.QtGui import QTextCursor
-from PySide6.QtWidgets import (QApplication, QComboBox, QDialog, QDialogButtonBox, QFileDialog, QFormLayout, QMessageBox,
+from PySide6.QtWidgets import (QApplication, QCheckBox, QComboBox, QDialog, QDialogButtonBox, QFileDialog, QFormLayout, QMessageBox,
                                QGroupBox, QHBoxLayout, QLabel, QLineEdit, QMainWindow, QPlainTextEdit, QPushButton,
                                QSplitter, QTextBrowser, QVBoxLayout, QWidget)
 
@@ -23,7 +23,7 @@ from catalog import BRAINS
 APP_DIR = Path(__file__).resolve().parent
 WIN = os.name == "nt"
 CONFIG = Path.home() / ".codedeck.json"
-DEFAULTS = {"project": "", "brain": "gemini", "brain_model": "", "custom_cmd": ""}
+DEFAULTS = {"project": "", "brain": "gemini", "brain_model": "", "custom_cmd": "", "auto_test": True}
 ANSI = re.compile(r"\x1b\[[0-9;?]*[A-Za-z]")
 AUTH_WORDS = ("not authenticated", "login", "log in", "api key", "credential", "unauthorized", "401", "oauth")
 LIMIT_WORDS = ("quota", "rate limit", "rate_limit", "429", "resource_exhausted", "usage limit", "too many requests")
@@ -36,10 +36,11 @@ Save tokens: open only the files the task needs, never re-read a file you alread
 no sub-agents, no long plans or explanations. Change only what the task needs, keep the project's style.
 After code changes run the project's tests/build if it has them and fix what breaks.
 Do not commit (the app does), never push or touch secrets; ask before deleting data or deploying.
-Final reply: short, in Greek: files changed and what was checked.
-
-User message:
-"""
+Final reply: short, in Greek: files changed and what was checked."""
+SUMMARY = ("Summarize this session for a fresh one, max 150 words, plain text, no tool calls: the goal, what is "
+           "done (files), what is still open, key decisions.")
+MARK = ("<!-- CodeDeck:start -->", "<!-- CodeDeck:end -->")
+APPROVAL_WORDS = ("requires approval", "not allowed", "permission denied", "was denied", "denied by", "not permitted")
 
 
 def load():
@@ -111,6 +112,57 @@ def brain_args(brain: str, prompt: str, model: str, resume: bool) -> list:
     return args
 
 
+def detect_cmds(root: Path) -> dict:
+    """Εντολές test/build/lint του project, από τα αρχεία του (χωρίς να ψάχνει το AI)."""
+    out = {}
+    pj = root / "package.json"
+    if pj.is_file():
+        try:
+            scripts = json.loads(pj.read_text(encoding="utf-8")).get("scripts") or {}
+        except (OSError, ValueError, AttributeError):
+            scripts = {}
+        pm = "pnpm" if (root / "pnpm-lock.yaml").exists() else "yarn" if (root / "yarn.lock").exists() else "npm"
+        for k in ("test", "build", "lint"):
+            if scripts.get(k) and "no test specified" not in scripts[k]:
+                out[k] = f"{pm} test" if k == "test" else f"{pm} run {k}"
+    if (root / "Cargo.toml").is_file():
+        out.setdefault("build", "cargo build")
+        out.setdefault("test", "cargo test")
+    if (root / "go.mod").is_file():
+        out.setdefault("build", "go build ./...")
+        out.setdefault("test", "go test ./...")
+    if any(root.glob("*.sln")) or any(root.glob("*.csproj")) or any(root.glob("*/*.csproj")):
+        out.setdefault("build", "dotnet build")
+        if any(root.glob("*Test*.csproj")) or any(root.glob("*/*Test*.csproj")):
+            out.setdefault("test", "dotnet test")
+    py = root / "pyproject.toml"
+    if (root / "pytest.ini").is_file() or (root / "tests").is_dir() or any(root.glob("test_*.py")) or (
+            py.is_file() and "pytest" in py.read_text(encoding="utf-8", errors="ignore")):
+        out.setdefault("test", "python -m pytest -q")
+    return out
+
+
+def write_memo(root: Path, name: str) -> Path:
+    """Γράφει/ανανεώνει το τμήμα του CodeDeck στο αρχείο οδηγιών (GEMINI.md, CLAUDE.md...), χωρίς να σβήνει τα άλλα."""
+    cmds = detect_cmds(root)
+    body = "\n".join([
+        MARK[0], "## Working rules (CodeDeck)", f"Project: {root.name}.",
+        ("Checks: " + "; ".join(f"{k}: `{v}`" for k, v in cmds.items()) + ".") if cmds else "No test/build command found.",
+        "- Small steps. Open only the files the task needs; never re-read a file you already have.",
+        "- Change only what the task needs and keep the existing style.",
+        "- After code changes run the checks above and fix what breaks.",
+        "- Do not commit or push (the CodeDeck app commits after each answer). Never touch secrets (.env, keys).",
+        "- Reply to the user briefly, in Greek.", MARK[1]])
+    path = root / name
+    old = path.read_text(encoding="utf-8") if path.is_file() else ""
+    if MARK[0] in old and MARK[1] in old:
+        new = old[:old.index(MARK[0])] + body + old[old.index(MARK[1]) + len(MARK[1]):]
+    else:
+        new = (old.rstrip() + "\n\n" if old.strip() else "") + body + "\n"
+    path.write_text(new, encoding="utf-8")
+    return path
+
+
 class Window(QMainWindow):
     def __init__(self):
         super().__init__()
@@ -131,6 +183,17 @@ class Window(QMainWindow):
         self.last_out = 0.0
         self.tokens = 0
         self.work = ""
+        self.answer = ""        # κείμενο απάντησης (για τη σύνοψη)
+        self.carry = ""         # σύνοψη που περνά στη νέα συζήτηση
+        self.summarizing = False
+        self.turns = 0
+        self.last_launch = None
+        self.retry_at = 0.0
+        self.retried = False
+        self.limited = False
+        self.warned = False
+        self.tester = None
+        self.test_cmd = ""
         self.tick = QTimer(self)
         self.tick.timeout.connect(self.on_tick)
 
@@ -161,6 +224,15 @@ class Window(QMainWindow):
         bform.addRow("Μοντέλο:", self.brain_model)
         bform.addRow("Εντολή:", self.custom_cmd)
         bform.addRow(self.brain_note)
+        self.auto_test = QCheckBox("Αυτόματο test μετά από κάθε αλλαγή του AI")
+        self.auto_test.setChecked(bool(self.cfg["auto_test"]))
+        self.auto_test.toggled.connect(self.store)
+        memo_btn = QPushButton("Αρχείο οδηγιών project")
+        memo_btn.setToolTip("Γράφει κανόνες και εντολές test/build στο αρχείο που διαβάζει μόνο του το CLI "
+                            "(GEMINI.md, CLAUDE.md, AGENTS.md...)")
+        memo_btn.clicked.connect(self.make_memo)
+        bform.addRow(self.auto_test)
+        bform.addRow(memo_btn)
         bbox = QGroupBox("🤖  AI CLI")
         bbox.setLayout(bform)
 
@@ -216,6 +288,14 @@ class Window(QMainWindow):
         actions.addWidget(new_btn)
         actions.addWidget(log_btn)
         actions.addWidget(self.undo_btn)
+        diff_btn = QPushButton("Διαφορά")
+        diff_btn.setToolTip("Τι άλλαξε στην τελευταία αλλαγή (με χρώματα)")
+        diff_btn.clicked.connect(self.show_diff)
+        sum_btn = QPushButton("Σύνοψη → νέα")
+        sum_btn.setToolTip("Το AI γράφει σύνοψη και ξεκινά νέα, μικρότερη συζήτηση με αυτήν (λιγότερα tokens)")
+        sum_btn.clicked.connect(self.summarize)
+        actions.insertWidget(1, sum_btn)
+        actions.addWidget(diff_btn)
         actions.addStretch(1)
         actions.addWidget(self.stop_btn)
         actions.addWidget(self.send_btn)
@@ -320,7 +400,8 @@ class Window(QMainWindow):
 
     def store(self):
         self.cfg.update(project=self.project.text().strip(), brain=self.brain.currentData(),
-                        brain_model=self.brain_model.text().strip(), custom_cmd=self.custom_cmd.text().strip())
+                        brain_model=self.brain_model.text().strip(), custom_cmd=self.custom_cmd.text().strip(),
+                        auto_test=self.auto_test.isChecked())
         save(self.cfg)
 
     def pick_project(self):
@@ -394,6 +475,8 @@ class Window(QMainWindow):
         styles = {"you": ("#9ecbff", "Εσύ"), "brain": ("#e6e6e6", name), "tool": ("#8a8a8a", "εργαλείο"), "info": ("#8a8a8a", ""),
                   "error": ("#ff7b72", "Σφάλμα")}
         color, label = styles.get(kind, ("#cccccc", kind))
+        if kind == "brain":
+            self.answer += text + "\n"
         body = html.escape(text).replace("\n", "<br>")
         head = f"<b style='color:{color}'>{label}</b><br>" if label else ""
         self.view.append(f"<div style='margin:6px 0;color:{color}'>{head}{body}</div>")
@@ -407,6 +490,7 @@ class Window(QMainWindow):
         self.failed = True
         low = text.lower()
         if any(w in low for w in LIMIT_WORDS):
+            self.limited = True
             text += "\nΈφτασες το όριο της συνδρομής: ξαναδοκίμασε σε λίγο ή διάλεξε άλλο CLI (⚙)."
         elif any(w in low for w in AUTH_WORDS):
             text += "\nΔεν έχεις συνδεθεί: πάτα «Σύνδεση» (ή βάλε κλειδί API στο περιβάλλον)."
@@ -415,22 +499,23 @@ class Window(QMainWindow):
     # ---------- run ----------
     def send(self):
         text = self.input.toPlainText().strip()
-        root = Path(self.project.text().strip())
-        if not text or self.proc:
+        if not text or self.proc or self.tester:
             return
+        self.run(text)
+
+    def run(self, text, summary=False):
+        root = Path(self.project.text().strip())
         probs = self.problems()
         if probs:
             self.add("error", "Πριν ξεκινήσεις:\n" + "\n".join(f"• {t}" for _, t in probs))
             return
         self.store()
+        if not self.ensure_git(root):
+            return
         key = self.brain.currentData()
-        prompt = text if self.resume and key != "custom" else PROMPT + text  # το δικό σου CLI δεν θυμάται
+        prompt = text if self.resume and key != "custom" else self.intro(root) + text  # το δικό σου CLI δεν θυμάται
         if key == "custom":
-            tmpl = self.cfg["custom_cmd"]
-            if "{prompt}" not in tmpl:
-                self.add("error", "Η εντολή πρέπει να έχει {prompt}, π.χ.  mycli -p {prompt}")
-                return
-            parts = shlex.split(tmpl, posix=not WIN)
+            parts = shlex.split(self.cfg["custom_cmd"], posix=not WIN)
             exe = find(parts[0]) or parts[0]
             args = [p.replace("{prompt}", prompt) for p in parts[1:]]
         else:
@@ -439,24 +524,68 @@ class Window(QMainWindow):
                 self.add("error", f"Δεν βρέθηκε το {self.b()['label']}. Πάτα «Εγκατάσταση».")
                 return
             args = brain_args(key, prompt, self.cfg["brain_model"], self.resume)
-        if not self.ensure_git(root):
-            return
-        self.input.clear()
-        self.add("you", text)
+        if not summary:
+            self.input.clear()
+            self.add("you", text)
+            self.task = text
+            self.carry = ""
+        self.summarizing = summary
+        self.retried = False
+        self.retry_at = 0.0
+        self.launch(exe, args, root)
+
+    def intro(self, root: Path) -> str:
+        """Το πρώτο μήνυμα νέας συζήτησης: οδηγίες, εντολές ελέγχου, χάρτης αρχείων, σύνοψη προηγούμενης."""
+        parts = [PROMPT]
+        cmds = detect_cmds(root)
+        if cmds:
+            parts.append("Project checks: " + "; ".join(f"{k}: `{v}`" for k, v in cmds.items()))
+        tree = self.project_map()
+        if tree:
+            parts.append("Project files (use this instead of listing directories):\n" + tree)
+        if self.carry:
+            parts.append("Summary of the previous session:\n" + self.carry)
+        return "\n\n".join(parts) + "\n\nUser message:\n"
+
+    def project_map(self, limit=2500) -> str:
+        """Τα αρχεία του project ανά φάκελο, σε λίγους χαρακτήρες: γλιτώνει δεκάδες κλήσεις list/glob του AI."""
+        code, out = self.git("ls-files", "-co", "--exclude-standard")
+        if code != 0 or not out:
+            return ""
+        dirs = {}
+        for f in out.splitlines():
+            d, _, n = f.rpartition("/")
+            dirs.setdefault(d or ".", []).append(n)
+        lines, size = [], 0
+        for d in sorted(dirs):
+            names = sorted(dirs[d])
+            ln = f"{d}/: " + ", ".join(names[:30]) + (f" (+{len(names) - 30})" if len(names) > 30 else "")
+            if size + len(ln) > limit:
+                lines.append(f"… (+{len(dirs) - len(lines)} folders)")
+                break
+            lines.append(ln)
+            size += len(ln) + 1
+        return "\n".join(lines)
+
+    def env(self):
         env = QProcessEnvironment.systemEnvironment()
         env.insert("PATH", os.pathsep.join([str(d) for d in BUNDLED] + [env.value("PATH")]))
         env.insert("GEMINI_CLI_TRUST_WORKSPACE", "true")  # ο φάκελος τον διάλεξε ο χρήστης· αλλιώς το Gemini αρνείται headless
+        return env
+
+    def launch(self, exe, args, root):
+        self.last_launch = (exe, args, root)
         self.proc = QProcess(self)
-        self.proc.setProcessEnvironment(env)
+        self.proc.setProcessEnvironment(self.env())
         self.proc.setWorkingDirectory(str(root))
         self.proc.readyReadStandardOutput.connect(self.on_stdout)
         self.proc.readyReadStandardError.connect(self.on_stderr)
         self.proc.finished.connect(self.on_finished)
         self.proc.errorOccurred.connect(self.on_error)
-        self.task = text
         self.buf, self.text, self.err, self.answered, self.pending = b"", "", "", False, set()
-        self.failed = False
-        self.work = "Το AI σκέφτεται"
+        self.failed = self.limited = self.warned = False
+        self.answer = ""
+        self.work = "Γράφει σύνοψη" if self.summarizing else "Το AI σκέφτεται"
         self.send_btn.setEnabled(False)
         self.stop_btn.setEnabled(True)
         self.started = self.last_out = time.monotonic()
@@ -505,9 +634,13 @@ class Window(QMainWindow):
         """Commit όσων άλλαξε το AI σε αυτή την απάντηση."""
         code, status = self.git("status", "--porcelain")
         if code != 0 or not status:
-            return
-        if self.commit("CodeDeck: " + " ".join(self.task.split())[:70]):
-            self.add("info", f"✔ Commit: {len(status.splitlines())} αρχείο(α) άλλαξαν. Κουμπί «Αναίρεση» για επαναφορά.")
+            return False
+        if not self.commit("CodeDeck: " + " ".join(self.task.split())[:70]):
+            return False
+        files = [ln[3:].strip() for ln in status.splitlines()]
+        more = f" (+{len(files) - 8})" if len(files) > 8 else ""
+        self.add("info", f"✔ Commit, άλλαξαν: {', '.join(files[:8])}{more}\n«Διαφορά» για να τα δεις · «Αναίρεση» για επαναφορά.")
+        return True
 
     def undo(self):
         if self.proc or "project" in {a for a, _ in self.problems()}:
@@ -522,6 +655,13 @@ class Window(QMainWindow):
         self.add("info" if ok else "error", "↩ Αναιρέθηκε: " + last if ok else "Η αναίρεση απέτυχε.")
 
     def stop(self):
+        if self.retry_at:
+            self.retry_at = 0.0
+            self.tick.stop()
+            self.stop_btn.setEnabled(False)
+            self.add("info", "Η ξαναδοκιμή ακυρώθηκε.")
+        if self.tester:
+            self.tester.kill()
         if self.proc:
             self.proc.kill()
             self.add("info", "Διακόπηκε.")
@@ -530,8 +670,91 @@ class Window(QMainWindow):
         if self.proc:
             return
         self.resume = False
+        self.carry = ""
+        self.turns = 0
         self.view.clear()
         self.add("info", "Νέα συζήτηση.")
+
+    def summarize(self):
+        if self.proc or self.tester:
+            return
+        if not self.resume or self.brain.currentData() == "custom":
+            self.new_chat()
+            return
+        self.add("info", "Το AI γράφει σύνοψη της συζήτησης…")
+        self.run(SUMMARY, summary=True)
+
+    def make_memo(self):
+        root = Path(self.project.text().strip())
+        if not root.is_dir():
+            self.add("error", "Διάλεξε πρώτα τον φάκελο του project (κουμπί 📁).")
+            return
+        path = write_memo(root, self.b()["memo"])
+        self.add("info", f"✔ Γράφτηκε το {path.name}: το CLI το διαβάζει μόνο του σε κάθε συζήτηση "
+                         "(κανόνες και εντολές test/build).")
+
+    def show_diff(self):
+        if "project" in {a for a, _ in self.problems()}:
+            return
+        code, out = self.git("show", "--stat", "--patch", "--format=%s%n", "HEAD")
+        if code != 0 or not out:
+            self.add("info", "Δεν υπάρχουν αλλαγές ακόμα.")
+            return
+        rows = []
+        for ln in out[:200000].splitlines():
+            c = "#7ee787" if ln.startswith("+") and not ln.startswith("+++") else \
+                "#ff7b72" if ln.startswith("-") and not ln.startswith("---") else \
+                "#79c0ff" if ln.startswith(("@@", "diff ")) else "#c9d1d9"
+            rows.append(f"<span style='color:{c}'>{html.escape(ln) or ' '}</span>")
+        dlg = QDialog(self)
+        dlg.setWindowTitle("Διαφορά τελευταίας αλλαγής")
+        dlg.resize(900, 650)
+        view = QTextBrowser()
+        view.setHtml("<pre style='font-family:Consolas,monospace;font-size:13px'>" + "\n".join(rows) + "</pre>")
+        box = QDialogButtonBox()
+        box.addButton("Κλείσιμο", QDialogButtonBox.RejectRole)
+        box.rejected.connect(dlg.reject)
+        lay = QVBoxLayout(dlg)
+        lay.addWidget(view)
+        lay.addWidget(box)
+        dlg.open()
+
+    def run_tests(self):
+        root = Path(self.project.text().strip())
+        self.test_cmd = detect_cmds(root).get("test", "")
+        if not self.test_cmd:
+            return
+        self.tester = QProcess(self)
+        self.tester.setProcessEnvironment(self.env())
+        self.tester.setWorkingDirectory(str(root))
+        self.tester.setProcessChannelMode(QProcess.MergedChannels)
+        self.tester.finished.connect(self.tests_done)
+        self.tester.errorOccurred.connect(lambda e: e == QProcess.FailedToStart and self.tests_done(-1))
+        self.send_btn.setEnabled(False)
+        self.stop_btn.setEnabled(True)
+        self.status.setText(f"Τρέχει έλεγχος: {self.test_cmd}…")
+        tester = self.tester
+        QTimer.singleShot(300000, lambda: tester.state() != QProcess.NotRunning and tester.kill())  # όριο 5 λεπτά
+        if WIN:
+            self.tester.start("cmd.exe", ["/c", self.test_cmd])
+        else:
+            self.tester.start("sh", ["-c", self.test_cmd])
+
+    def tests_done(self, code, *_):
+        if not self.tester:
+            return
+        out = ANSI.sub("", self.decode(bytes(self.tester.readAll()))).strip()
+        self.tester = None
+        self.send_btn.setEnabled(True)
+        self.stop_btn.setEnabled(False)
+        if code == 0:
+            self.add("info", f"✔ Ο έλεγχος πέρασε ({self.test_cmd}).")
+            self.status.setText("Έτοιμο · ο έλεγχος πέρασε")
+            return
+        tail = out[-1500:] or f"exit code {code}"
+        self.add("error", f"✖ Ο έλεγχος απέτυχε ({self.test_cmd}):\n{tail[-800:]}")
+        self.input.setPlainText(f"The check `{self.test_cmd}` fails after your change:\n{tail}\nFix it.")
+        self.status.setText("Ο έλεγχος απέτυχε: πάτα «Αποστολή» για να το διορθώσει το AI.")
 
     def show_log(self):
         p = QProcess(self)
@@ -600,9 +823,16 @@ class Window(QMainWindow):
 
     def tool_done(self, call_id, output):
         out = str(output or "").strip()
+        if out and not self.warned and any(w in out.lower() for w in APPROVAL_WORDS):
+            self.denied()
         if out and ("error" in out.lower() or "failed" in out.lower()):
             self.add("tool", out[-600:])  # δείξε μόνο αποτυχίες εντολών, όχι κάθε αρχείο που διαβάστηκε
         self.work = "Το AI δουλεύει"
+
+    def denied(self, what=""):
+        self.warned = True
+        self.add("info", "⚠ Το CLI ζήτησε έγκριση" + (f" ({what})" if what else "") + ", που δεν δίνεται χωρίς διάλογο: "
+                 "επιτρέπονται αλλαγές αρχείων, git και εντολές test/build. Αν χρειάζεται κάτι άλλο, τρέξ' το εσύ.")
 
     def usage(self, ev):
         """Μέτρηση tokens από το τελικό γεγονός κάθε CLI (Claude: usage, Gemini: stats, Codex: usage)."""
@@ -615,9 +845,20 @@ class Window(QMainWindow):
     def ready_text(self, extra=""):
         secs = int(time.monotonic() - self.started)
         tok = f" · {self.tokens:,} tokens".replace(",", ".") if self.tokens else ""
-        return f"Έτοιμο · {secs}s{tok}{extra}"
+        big = " · μεγάλη συζήτηση: «Σύνοψη → νέα» γλιτώνει tokens" if self.turns >= 10 else ""
+        return f"Έτοιμο · {secs}s{tok}{extra}{big}"
 
     def on_tick(self):
+        if self.retry_at and not self.proc:
+            left = int(self.retry_at - time.monotonic())
+            if left > 0:
+                self.status.setText(f"Όριο συνδρομής: ξαναδοκιμή σε {left}s (Διακοπή = ακύρωση)")
+                return
+            self.retry_at = 0.0
+            self.retried = True
+            self.add("info", "Ξαναδοκιμή…")
+            self.launch(*self.last_launch)
+            return
         if not self.proc:
             return
         now = time.monotonic()
@@ -670,6 +911,9 @@ class Window(QMainWindow):
             if ev.get("is_error"):
                 self.error((ev.get("error") or {}).get("message") if isinstance(ev.get("error"), dict)
                            else ev.get("result") or ev.get("subtype"))
+            denials = ev.get("permission_denials") or []
+            if denials and not self.warned:
+                self.denied(", ".join(sorted({str(d.get("tool_name", "?")) for d in denials if isinstance(d, dict)})))
             self.usage(ev)
 
     def ev_codex(self, ev):
@@ -710,13 +954,28 @@ class Window(QMainWindow):
         killed = self.proc.exitStatus() == QProcess.CrashExit
         if code != 0 and not killed and not self.failed:
             self.error(self.err.strip() or f"Το CLI τερμάτισε με κωδικό {code}.")
-        elif self.answered and not self.failed and not killed:
+        ok = self.answered and not self.failed and not killed
+        if ok and self.summarizing:
+            self.carry = self.answer.strip()[-3000:]
+            self.resume, self.turns = False, 0
+            self.view.clear()
+            self.add("info", "Νέα συζήτηση με σύνοψη της προηγούμενης:\n" + self.carry)
+        elif ok:
             self.resume = True  # το επόμενο μήνυμα συνεχίζει την ίδια συζήτηση (χωρίς να ξαναστέλνει οδηγίες)
-        self.commit_changes()
+            self.turns += 1
+        changed = self.commit_changes()
         self.proc = None
+        self.summarizing = False
         self.send_btn.setEnabled(True)
         self.stop_btn.setEnabled(False)
         self.status.setText(self.ready_text(" · με σφάλμα" if self.failed else ""))
+        if self.limited and not self.retried and not killed and self.last_launch:
+            self.retry_at = time.monotonic() + 60  # μία αυτόματη ξαναδοκιμή
+            self.stop_btn.setEnabled(True)
+            self.tick.start(1000)
+            self.on_tick()
+        elif changed and self.auto_test.isChecked() and not killed:
+            self.run_tests()
 
     def closeEvent(self, ev):
         if self.proc:
